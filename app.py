@@ -246,7 +246,7 @@ async def play(
         "-c:a",
         "libopus",
         "-b:a",
-        "36k",
+        "64k",
         "-frame_duration",
         "60",
         "-application",
