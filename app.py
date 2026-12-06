@@ -1,6 +1,5 @@
 import asyncio
 from collections import deque
-import json
 import logging
 import os
 import random
@@ -9,9 +8,10 @@ import tempfile
 import time
 from urllib.parse import quote
 
-import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
+import httpx
+import yt_dlp
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("music-bridge")
@@ -65,8 +65,7 @@ SURPRISE_QUERIES = [
 # Remember last 80 played track keys/titles to avoid repeats for 2-3+ hours
 RECENT_PLAYED: deque[str] = deque(maxlen=80)
 
-# Cache flat search results for 30 min so "Next" switches in ~1-2 seconds!
-# key -> (timestamp, list of (webpage_or_direct_url, title, needs_ytdlp_resolve))
+# Cache search results for 30 min so "Next" switches in ~1 second!
 SEARCH_CACHE: dict[str, tuple[float, list[tuple[str, str, bool]]]] = {}
 SEARCH_CACHE_TTL_SEC = 1800.0
 
@@ -78,6 +77,32 @@ if _yt_cookies_env:
     _tmp.close()
     COOKIES_FILE = _tmp.name
     logger.info("Loaded YT_COOKIES secret into %s", COOKIES_FILE)
+
+# Keep reusable in-process yt-dlp instances so we NEVER pay the ~8-10s Python startup penalty on 0.1 vCPU!
+_YDL_FLAT_OPTS: dict = {
+    "quiet": True,
+    "no_warnings": True,
+    "extract_flat": True,
+    "ignoreerrors": True,
+    "socket_timeout": 6,
+    "skip_download": True,
+}
+if COOKIES_FILE:
+    _YDL_FLAT_OPTS["cookiefile"] = COOKIES_FILE
+
+_YDL_RESOLVE_OPTS: dict = {
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+    "format": "bestaudio[protocol^=http][ext=mp3]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+    "socket_timeout": 8,
+    "skip_download": True,
+}
+if COOKIES_FILE:
+    _YDL_RESOLVE_OPTS["cookiefile"] = COOKIES_FILE
+
+_YDL_FLAT = yt_dlp.YoutubeDL(_YDL_FLAT_OPTS)
+_YDL_RESOLVE = yt_dlp.YoutubeDL(_YDL_RESOLVE_OPTS)
 
 
 def _normalize_key(title: str) -> str:
@@ -159,7 +184,7 @@ async def _search_radio(query: str, skip: bool = False) -> list[tuple[str, str, 
         flags=re.IGNORECASE,
     ).strip()
 
-    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
         for mirror in RADIO_MIRRORS:
             try:
                 if wants_ua and (not cleaned or genre_tag):
@@ -225,39 +250,11 @@ async def _search_radio(query: str, skip: bool = False) -> list[tuple[str, str, 
     return []
 
 
-async def _flat_ytdlp_search(
-    search_expr: str,
-    extra_args: list[str] | None = None,
-    timeout_sec: float = 8.0,
-) -> list[tuple[str, str, bool]]:
-    """Super-fast flat search (~1s for 15 tracks!): returns webpage URLs to resolve lazily."""
-    cmd = [
-        "yt-dlp",
-        "--flat-playlist",
-        "--no-warnings",
-        "--ignore-errors",
-        "-J",
-        "--socket-timeout",
-        "6",
-    ]
-    if extra_args:
-        cmd.extend(extra_args)
-    cmd.append(search_expr)
-
+def _flat_ytdlp_search_sync(search_expr: str) -> list[tuple[str, str, bool]]:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        raw = stdout.decode("utf-8", errors="ignore").strip()
-        if not raw.startswith("{"):
-            err_msg = stderr.decode("utf-8", errors="ignore").strip().splitlines()
-            logger.warning("Flat search failed for %s: %s", search_expr, err_msg[-1] if err_msg else proc.returncode)
+        data = _YDL_FLAT.extract_info(search_expr, download=False)
+        if not isinstance(data, dict):
             return []
-
-        data = json.loads(raw)
         entries = data.get("entries") or []
         full_tracks: list[tuple[str, str, bool]] = []
         any_tracks: list[tuple[str, str, bool]] = []
@@ -275,62 +272,53 @@ async def _flat_ytdlp_search(
             title = (entry.get("title") or "Track").strip()
             duration = entry.get("duration") or 0
             any_tracks.append((page_url, title, True))
-            # Filter out SoundCloud Go+ 30s previews when duration is available
             if duration == 0 or (75 <= duration <= 900):
                 full_tracks.append((page_url, title, True))
 
         result = full_tracks if full_tracks else any_tracks
-        logger.info("Flat search '%s' found %d tracks", search_expr, len(result))
+        logger.info("In-process flat search '%s' -> %d tracks", search_expr, len(result))
         return result
+    except Exception as exc:
+        logger.warning("In-process flat search failed for %s: %s", search_expr, exc)
+        return []
+
+
+def _resolve_single_audio_url_sync(page_url: str) -> str | None:
+    try:
+        info = _YDL_RESOLVE.extract_info(page_url, download=False)
+        if not isinstance(info, dict):
+            return None
+        url = (info.get("url") or "").strip()
+        if url.startswith(("http://", "https://")):
+            return url
+        for fmt in reversed(info.get("formats") or []):
+            u = (fmt.get("url") or "").strip()
+            if u.startswith(("http://", "https://")):
+                return u
+    except Exception as exc:
+        logger.warning("In-process resolve failed for %s: %s", page_url, exc)
+    return None
+
+
+async def _flat_ytdlp_search(search_expr: str, timeout_sec: float = 8.0) -> list[tuple[str, str, bool]]:
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_flat_ytdlp_search_sync, search_expr), timeout=timeout_sec)
     except asyncio.TimeoutError:
         logger.warning("Flat search timed out for %s", search_expr)
-    except Exception as exc:
-        logger.warning("Flat search error for %s: %s", search_expr, exc)
-    return []
+        return []
 
 
-async def _resolve_single_audio_url(page_url: str) -> str | None:
-    """Resolve one track's direct audio URL (~1-2s instead of resolving 15 tracks upfront)."""
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "-f",
-        "bestaudio[protocol^=http][ext=mp3]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "-g",
-        "--socket-timeout",
-        "8",
-    ]
-    if "youtube.com" in page_url or "youtu.be" in page_url:
-        if COOKIES_FILE:
-            cmd.extend(["--cookies", COOKIES_FILE])
-        else:
-            cmd.extend(["--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded"])
-    cmd.append(page_url)
-
+async def _resolve_single_audio_url(page_url: str, timeout_sec: float = 10.0) -> str | None:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-        lines = [line.strip() for line in stdout.decode("utf-8", errors="ignore").splitlines() if line.strip()]
-        for line in lines:
-            if line.startswith(("http://", "https://")):
-                return line
-        err_msg = stderr.decode("utf-8", errors="ignore").strip().splitlines()
-        logger.warning("Resolve failed for %s: %s", page_url, err_msg[-1] if err_msg else proc.returncode)
+        return await asyncio.wait_for(asyncio.to_thread(_resolve_single_audio_url_sync, page_url), timeout=timeout_sec)
     except asyncio.TimeoutError:
         logger.warning("Resolve timed out for %s", page_url)
-    except Exception as exc:
-        logger.warning("Resolve error for %s: %s", page_url, exc)
-    return None
+        return None
 
 
 async def _search_audius(query: str, limit: int = 12) -> list[tuple[str, str, bool]]:
     try:
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             host_resp = await client.get("https://api.audius.co")
             if host_resp.status_code != 200:
                 return []
@@ -368,7 +356,6 @@ async def _search_audius(query: str, limit: int = 12) -> list[tuple[str, str, bo
 async def resolve_playlist(
     query: str, mode: str = "auto", skip: bool = False
 ) -> tuple[list[tuple[str, str, bool]], bool]:
-    """Fast flat playlist discovery (~1-2s). Returns ([(url_or_page, title, needs_resolve)], is_live_radio)."""
     q = query.strip()
     if not q or q.lower() in ("random", "surprise", "anything", "щось інше", "будь-що"):
         q, mode = random.choice(SURPRISE_QUERIES)
@@ -398,24 +385,15 @@ async def resolve_playlist(
         playlist = list(cached[1])
         logger.info("Cache HIT for '%s' (%d tracks)", q, len(playlist))
     else:
-        # Fast path:
-        # - If YT_COOKIES is provided, go straight to YouTube (100% original studio catalog, ~1s flat search!)
-        # - Otherwise go straight to SoundCloud (~1s flat search!) so we don't waste 15s on blocked datacenter YouTube
         if COOKIES_FILE:
-            playlist = await _flat_ytdlp_search(f"ytsearch15:{q}", ["--cookies", COOKIES_FILE])
+            playlist = await _flat_ytdlp_search(f"ytsearch15:{q}")
         if not playlist:
             playlist = await _flat_ytdlp_search(f"scsearch15:{q}")
-        if not playlist and not COOKIES_FILE:
-            playlist = await _flat_ytdlp_search(
-                f"ytsearch10:{q}",
-                ["--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded"],
-            )
         if not playlist:
             playlist = await _search_audius(q, limit=12)
 
         if playlist:
             SEARCH_CACHE[cache_key] = (now, list(playlist))
-            # Prevent unbounded cache growth
             if len(SEARCH_CACHE) > 50:
                 oldest_key = min(SEARCH_CACHE, key=lambda k: SEARCH_CACHE[k][0])
                 SEARCH_CACHE.pop(oldest_key, None)
@@ -440,7 +418,7 @@ async def resolve_playlist(
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    yt_status = "YouTube (YT_COOKIES активні ✓)" if COOKIES_FILE else "SoundCloud + Radio (додайте YT_COOKIES для 100% YouTube)"
+    source_label = "YouTube + Radio" if COOKIES_FILE else "SoundCloud + Audius + Radio (швидкий режим)"
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>XiaoZhi Music Bridge</title>
@@ -449,7 +427,7 @@ input{{width:68%;padding:10px;border-radius:6px;border:1px solid #444;background
 button{{padding:10px 14px;border-radius:6px;border:0;background:#2b7;color:#fff;cursor:pointer;margin-left:4px}}
 audio{{width:100%;margin-top:20px}}</style></head><body>
 <h2>XiaoZhi Free Cloud Music Bridge</h2>
-<p>Джерело: <b>{yt_status}</b></p>
+<p>Режим: <b>{source_label}</b></p>
 <form onsubmit="play(event,0)">
 <input id="q" placeholder="Alan Walker, Океан Ельзи, або українське радіо" required>
 <button type="submit">Слухати</button>
@@ -464,7 +442,7 @@ const p=document.getElementById('player');p.src='/play?q='+q+'&skip='+skip+'&t='
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "youtube_cookies": COOKIES_FILE is not None, "recent_history": len(RECENT_PLAYED)}
+    return {"status": "ok", "recent_history": len(RECENT_PLAYED), "cached_queries": len(SEARCH_CACHE)}
 
 
 async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
@@ -484,8 +462,8 @@ async def play(
 ):
     t0 = time.monotonic()
     playlist, is_live_radio = await resolve_playlist(q, mode=mode, skip=bool(skip))
+    t_search = time.monotonic() - t0
 
-    # Resolve ONLY the first playable track upfront so playback starts in ~2-3s!
     first_stream_url: str | None = None
     first_title = playlist[0][1]
     start_index = 0
@@ -502,9 +480,11 @@ async def play(
         raise HTTPException(status_code=502, detail=f"Could not resolve audio stream for: {q}")
 
     _mark_played(first_title)
+    total_ready = time.monotonic() - t0
     logger.info(
-        "Ready in %.2fs: '%s' (%s, queue=%d)",
-        time.monotonic() - t0,
+        "Ready in %.2fs (search=%.2fs): '%s' (%s, queue=%d)",
+        total_ready,
+        t_search,
         first_title,
         "radio" if is_live_radio else "playlist",
         len(playlist) - start_index,
@@ -513,11 +493,13 @@ async def play(
     if is_live_radio or (len(playlist) - start_index) <= 1:
         ffmpeg_cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-probesize", "32768", "-analyzeduration", "500000",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
             "-i", first_stream_url,
             "-vn", "-ac", "1", "-ar", "24000",
-            "-c:a", "libopus", "-b:a", "64k", "-compression_level", "5",
+            "-c:a", "libopus", "-b:a", "64k", "-compression_level", "3",
             "-frame_duration", "60", "-application", "audio",
+            "-flush_packets", "1",
             "-f", "ogg", "pipe:1",
         ]
         proc = await asyncio.create_subprocess_exec(
@@ -542,17 +524,18 @@ async def play(
             media_type="audio/ogg",
             headers={
                 "X-Track-Title": _clean_header_title(first_title),
+                "X-Resolve-Time": f"{total_ready:.2f}s",
                 "Cache-Control": "no-store",
             },
         )
 
-    # Continuous multi-track playlist: resolve remaining tracks lazily while previous track plays!
     remaining_tracks = playlist[start_index + 1 :]
     encoder = await asyncio.create_subprocess_exec(
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
-        "-c:a", "libopus", "-b:a", "64k", "-compression_level", "5",
+        "-c:a", "libopus", "-b:a", "64k", "-compression_level", "3",
         "-frame_duration", "60", "-application", "audio",
+        "-flush_packets", "1",
         "-f", "ogg", "pipe:1",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -566,6 +549,7 @@ async def play(
         assert encoder.stdin is not None
         dec = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-probesize", "32768", "-analyzeduration", "500000",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
             "-i", audio_url,
             "-vn", "-f", "s16le", "-ar", "24000", "-ac", "1", "pipe:1",
@@ -590,10 +574,8 @@ async def play(
 
     async def pcm_feeder():
         try:
-            # Play track #1 immediately (already resolved)
             if not await stream_one_pcm(first_stream_url):
                 return
-            # Lazily resolve and play tracks #2..N
             for idx, (url_or_page, track_title, needs_resolve) in enumerate(remaining_tracks, start=2):
                 if stop_event.is_set():
                     break
@@ -636,6 +618,7 @@ async def play(
         media_type="audio/ogg",
         headers={
             "X-Track-Title": _clean_header_title(first_title),
+            "X-Resolve-Time": f"{total_ready:.2f}s",
             "Cache-Control": "no-store",
         },
     )
